@@ -1,1 +1,151 @@
 
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Selavu</title>
+<script src="https://cdn.jsdelivr.net/npm/@azure/msal-browser@2.38.3/lib/msal-browser.min.js"></script>
+<style>
+:root{--bg:#fff;--fg:#1c1c1e;--mut:#6b7280;--card:#f3f4f6;--acc:#0f766e;--out:#dc2626;--in:#16a34a;--bd:#e5e7eb}
+@media(prefers-color-scheme:dark){:root{--bg:#111315;--fg:#f1f1f1;--mut:#9ca3af;--card:#1c1f22;--acc:#2dd4bf;--bd:#2d3135}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px system-ui,sans-serif;max-width:640px;margin:auto;padding:14px}
+h1{font-size:20px;margin:0}.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:10px 0}
+button,select,input{font:inherit;padding:8px 12px;border-radius:10px;border:1px solid var(--bd);background:var(--card);color:var(--fg)}
+button.on{background:var(--acc);color:#fff;border-color:var(--acc)}
+.total{font-size:30px;font-weight:700;margin:6px 0}.card{background:var(--card);border-radius:12px;padding:10px 12px;margin:6px 0}
+.cat{display:flex;justify-content:space-between;cursor:pointer}.sub{color:var(--mut);font-size:13px}
+.tx{border-top:1px solid var(--bd);padding:8px 0}.tx:first-child{border:0}
+.amt{font-weight:600}.out{color:var(--out)}.in{color:var(--in)}
+input[type=range]{width:100%;padding:0}input[type=search]{flex:1;min-width:140px}
+#msg{color:var(--mut);font-size:13px}
+</style></head><body>
+<h1>₹ Selavu</h1>
+<div class="row"><button id="btnLogin">Sign in with Outlook</button><button id="btnSync" style="display:none">Sync now</button><span id="msg"></span></div>
+<div id="app" style="display:none">
+  <div class="row"><select id="month"></select>
+    <button id="bOut" class="on">Expenses</button><button id="bIn">Income</button></div>
+  <div class="total" id="total"></div>
+  <div id="chart"></div><input type="range" id="slider" min="1" max="31" value="1">
+  <div class="sub" id="dayInfo"></div>
+  <div class="row"><input type="search" id="q" placeholder="Search a name"></div>
+  <div id="cats"></div><h3 id="listTitle" style="margin:14px 0 4px">Payments</h3><div id="list"></div>
+</div>
+<script>
+// ===== SETTINGS =====
+const CLIENT_ID = "PASTE-YOUR-AZURE-CLIENT-ID";
+const START_IST = "2026-09-01";           // import from this date (IST)
+const SENDERS = ["hdfcbank"];             // only emails from addresses containing these words; [] = any sender
+const CATS = ["Food","Groceries","Transport","Shopping","Bills","Health","Entertainment","Transfers","Other"];
+// =====================
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const inr = n => "₹" + n.toLocaleString("en-IN", {maximumFractionDigits: 2});
+const load = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d } catch { return d } };
+let txns = load("sel_tx", []), cats = load("sel_cat", {}), flow = "out", catSel = null, month = "";
+
+const ms = new msal.PublicClientApplication({
+  auth: { clientId: CLIENT_ID, authority: "https://login.microsoftonline.com/common",
+          redirectUri: location.origin + location.pathname },
+  cache: { cacheLocation: "localStorage" }
+});
+const SCOPES = ["Mail.Read"];
+const say = t => $("msg").textContent = t || "";
+
+async function token() {
+  const acc = ms.getAllAccounts()[0];
+  if (!acc) throw new Error("not signed in");
+  try { return (await ms.acquireTokenSilent({ scopes: SCOPES, account: acc })).accessToken; }
+  catch { ms.acquireTokenRedirect({ scopes: SCOPES, account: acc }); throw new Error("Re-signing in…"); }
+}
+$("btnLogin").onclick = () => ms.loginRedirect({ scopes: SCOPES });
+$("btnSync").onclick = sync;
+
+function parse(m) {
+  if (SENDERS.length) {
+    const from = (m.from?.emailAddress?.address || "").toLowerCase();
+    if (!SENDERS.some(s => from.includes(s.toLowerCase()))) return null;
+  }
+  const text = ((m.subject || "") + " " + (m.body?.content || m.bodyPreview || "")).replace(/\s+/g, " ");
+  const am = text.match(/(?:rs\.?|inr|₹)\s*([\d,]+(?:\.\d{1,2})?)/i);
+  if (!am) return null;
+  const cr = text.search(/credited (?:to|in) your|has been credited|successfully credited|money received|you have received/i);
+  const dr = text.search(/debited|spent|paid|withdrawn|sent (?:rs|inr|₹)|purchase|upi txn/i);
+  if (cr < 0 && dr < 0) return null;
+  const f = cr >= 0 ? "in" : "out";
+  if (f === "in" && /pre-?approved|loan offer|apply now|congratulations/i.test(text)) return null;
+  let name = "", r;
+  if ((r = text.match(/VPA\s+\S+\s*\(([^)]+)\)/i))) name = r[1].trim();
+  else if ((r = text.match(/VPA\s+(\S+)/i))) name = r[1];
+  const day = new Date(m.receivedDateTime).toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
+  return { id: m.id, day, flow: f, amount: parseFloat(am[1].replace(/,/g, "")), name: name || "Unknown", subject: m.subject || "" };
+}
+
+async function sync() {
+  try {
+    say("Syncing…");
+    const t = await token();
+    const since = new Date(START_IST + "T00:00:00+05:30").toISOString();
+    let url = "https://graph.microsoft.com/v1.0/me/messages?$top=100&$select=id,subject,from,receivedDateTime,bodyPreview,body"
+            + "&$orderby=receivedDateTime desc&$filter=" + encodeURIComponent("receivedDateTime ge " + since);
+    const have = new Set(txns.map(x => x.id)); let pages = 0, added = 0;
+    while (url && pages++ < 40) {
+      const res = await fetch(url, { headers: { Authorization: "Bearer " + t, Prefer: 'outlook.body-content-type="text"' } });
+      if (!res.ok) throw new Error("Graph " + res.status);
+      const j = await res.json();
+      for (const m of j.value) { if (have.has(m.id)) continue; const x = parse(m); if (x) { txns.push(x); have.add(m.id); added++; } }
+      url = j["@odata.nextLink"];
+    }
+    localStorage.setItem("sel_tx", JSON.stringify(txns));
+    say("Done. " + added + " new. " + new Date().toLocaleTimeString());
+    render();
+  } catch (e) { say("Sync failed: " + e.message); }
+}
+
+function ready() {
+  $("btnLogin").style.display = "none"; $("btnSync").style.display = ""; $("app").style.display = ""; render();
+}
+const key = x => x.name + "|" + x.flow;
+const catOf = x => cats[key(x)] || "Uncategorized";
+function setCat(x, c) { if (!c) return; cats[key(x)] = c; localStorage.setItem("sel_cat", JSON.stringify(cats)); render(); }
+
+function render() {
+  const months = [...new Set(txns.map(x => x.day.slice(0, 7)))].sort().reverse();
+  if (!months.length) months.push(new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" }).slice(0, 7));
+  if (!months.includes(month)) month = months[0];
+  $("month").innerHTML = months.map(m => `<option value="${m}" ${m === month ? "selected" : ""}>${m}</option>`).join("");
+  $("bOut").className = flow === "out" ? "on" : ""; $("bIn").className = flow === "in" ? "on" : "";
+  const q = $("q").value.trim().toLowerCase();
+  const all = txns.filter(x => x.day.startsWith(month) && x.flow === flow && (!q || x.name.toLowerCase().includes(q)));
+  $("total").textContent = (flow === "out" ? "Spent " : "Received ") + inr(all.reduce((s, x) => s + x.amount, 0));
+
+  const [Y, M] = month.split("-").map(Number), dim = new Date(Y, M, 0).getDate();
+  const per = Array(dim + 1).fill(0); all.forEach(x => per[+x.day.slice(8)] += x.amount);
+  const sl = $("slider"); sl.max = dim; const d = Math.min(+sl.value, dim); sl.value = d;
+  const mx = Math.max(...per, 1), w = 600 / dim;
+  $("chart").innerHTML = `<svg viewBox="0 0 600 90" width="100%">` + per.slice(1).map((v, i) =>
+    `<rect x="${i * w + 1}" y="${88 - v / mx * 84}" width="${w - 2}" height="${Math.max(v / mx * 84, v ? 1 : 0)}" rx="2" fill="${i + 1 === d ? "var(--acc)" : "var(--mut)"}" opacity="${i + 1 === d ? 1 : .45}"/>`).join("") + `</svg>`;
+  $("dayInfo").textContent = `Day ${d}: ${inr(per[d])}`;
+
+  const g = {}; all.forEach(x => (g[catOf(x)] ||= { t: 0, n: 0 }, g[catOf(x)].t += x.amount, g[catOf(x)].n++));
+  $("cats").innerHTML = Object.entries(g).sort((a, b) => b[1].t - a[1].t).map(([c, v]) =>
+    `<div class="card cat" data-c="${esc(c)}" style="${c === catSel ? "outline:2px solid var(--acc)" : ""}"><span>${esc(c)} <span class="sub">(${v.n})</span></span><b>${inr(v.t)}</b></div>`).join("") || `<div class="sub">No transactions for this month.</div>`;
+  document.querySelectorAll(".cat").forEach(el => el.onclick = () => { catSel = catSel === el.dataset.c ? null : el.dataset.c; render(); });
+
+  const list = all.filter(x => (!catSel || catOf(x) === catSel)).sort((a, b) => b.day.localeCompare(a.day));
+  $("listTitle").textContent = catSel ? catSel : "Payments";
+  $("list").innerHTML = list.map((x, i) => `<div class="tx"><div class="cat" style="cursor:default"><span>${esc(x.name)}</span><span class="amt ${x.flow}">${x.flow === "out" ? "−" : "+"}${inr(x.amount)}</span></div>
+    <div class="sub">${x.day} · ${esc(catOf(x))}</div>
+    <select data-i="${i}"><option value="">${cats[key(x)] ? "Change category" : "Add category"}</option>${CATS.map(c => `<option>${c}</option>`).join("")}<option value="__new">Type your own…</option></select></div>`).join("");
+  document.querySelectorAll("#list select").forEach(s => s.onchange = () => {
+    const x = list[+s.dataset.i]; let c = s.value;
+    if (c === "__new") c = (prompt("Category name") || "").trim();
+    setCat(x, c);
+  });
+}
+$("month").onchange = e => { month = e.target.value; catSel = null; render(); };
+$("bOut").onclick = () => { flow = "out"; catSel = null; render(); };
+$("bIn").onclick = () => { flow = "in"; catSel = null; render(); };
+$("q").oninput = render; $("slider").oninput = render;
+
+ms.handleRedirectPromise().then(() => { if (ms.getAllAccounts().length) { ready(); sync(); } })
+  .catch(e => say("Sign-in failed: " + e.message));
+</script></body></html>
