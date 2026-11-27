@@ -1,2 +1,0 @@
-# selavu
-Tracking my expenses
